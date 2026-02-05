@@ -25,44 +25,62 @@ type Client struct {
 	hooks  Hooks
 	creds  *credentials.Credentials
 
-	mu       sync.RWMutex
-	mcsClient *mcs.Client
-	keyPair   *crypto.KeyPair
+	// Storage options
+	credsFromOption      bool
+	disableFileStorage   bool
+	initialPersistentIDs []string
+	persistentIDsLoader  PersistentIDsLoader
+	persistentIDsSaver   PersistentIDsSaver
+
+	mu         sync.RWMutex
+	mcsClient  *mcs.Client
+	keyPair    *crypto.KeyPair
 	authSecret []byte
 }
 
 // NewClient creates a new Web Push client with the given configuration.
+// If credentials are not provided via WithCredentials, attempts to load from file.
 func NewClient(config *Config, opts ...Option) (*Client, error) {
 	if config == nil {
 		return nil, fmt.Errorf("config is required")
-	}
-
-	// Set defaults
-	if config.CredentialsFile == "" {
-		config.CredentialsFile = defaultCredentialsFile
-	}
-	if config.PersistentIDsFile == "" {
-		config.PersistentIDsFile = defaultPersistentIDsFile
 	}
 
 	c := &Client{
 		config: config,
 	}
 
-	// Apply options
+	// Apply options first (so we know if credentials were provided)
 	for _, opt := range opts {
 		opt(c)
 	}
 
-	// Try to load existing credentials
-	if creds, err := credentials.Load(config.CredentialsFile); err == nil {
-		c.creds = creds
-		// Reconstruct key pair from credentials
-		privKeyBytes, err := crypto.DecodeBase64URL(creds.Keys.PrivateKey)
+	// Set defaults only if file storage is not disabled
+	if !c.disableFileStorage {
+		if config.CredentialsFile == "" {
+			config.CredentialsFile = defaultCredentialsFile
+		}
+		if config.PersistentIDsFile == "" {
+			config.PersistentIDsFile = defaultPersistentIDsFile
+		}
+	}
+
+	// Try to load existing credentials from file only if:
+	// - Credentials were not provided via option
+	// - File storage is not disabled
+	// - CredentialsFile path is set
+	if !c.credsFromOption && !c.disableFileStorage && config.CredentialsFile != "" {
+		if creds, err := credentials.Load(config.CredentialsFile); err == nil {
+			c.creds = creds
+		}
+	}
+
+	// Reconstruct key pair from credentials if available
+	if c.creds != nil {
+		privKeyBytes, err := crypto.DecodeBase64URL(c.creds.Keys.PrivateKey)
 		if err == nil {
 			c.keyPair, _ = crypto.PrivateKeyFromBytes(privKeyBytes)
 		}
-		authSecret, err := crypto.DecodeBase64URL(creds.Keys.AuthSecret)
+		authSecret, err := crypto.DecodeBase64URL(c.creds.Keys.AuthSecret)
 		if err == nil {
 			c.authSecret = authSecret
 		}
@@ -148,10 +166,12 @@ func (c *Client) Register(ctx context.Context) (*SubscriptionInfo, error) {
 	c.authSecret = authSecret
 	c.mu.Unlock()
 
-	// Save credentials to file
-	if err := credentials.Save(c.config.CredentialsFile, creds); err != nil {
-		if c.hooks.OnError != nil {
-			c.hooks.OnError(fmt.Errorf("save credentials: %w", err))
+	// Save credentials to file only if file storage is enabled
+	if !c.disableFileStorage && c.config.CredentialsFile != "" {
+		if err := credentials.Save(c.config.CredentialsFile, creds); err != nil {
+			if c.hooks.OnError != nil {
+				c.hooks.OnError(fmt.Errorf("save credentials: %w", err))
+			}
 		}
 	}
 
@@ -171,7 +191,7 @@ func (c *Client) Register(ctx context.Context) (*SubscriptionInfo, error) {
 
 // Listen connects to MCS and listens for push notifications.
 // This method blocks until the context is cancelled.
-// Credentials must be available (either loaded or from Register).
+// Credentials must be available (either loaded, from Register, or via WithCredentials).
 func (c *Client) Listen(ctx context.Context) error {
 	c.mu.RLock()
 	creds := c.creds
@@ -180,7 +200,7 @@ func (c *Client) Listen(ctx context.Context) error {
 	c.mu.RUnlock()
 
 	if creds == nil {
-		return fmt.Errorf("no credentials available; call Register first or ensure credentials file exists")
+		return fmt.Errorf("no credentials available; call Register first, use WithCredentials, or ensure credentials file exists")
 	}
 
 	// Reconstruct key pair if not already done
@@ -209,16 +229,31 @@ func (c *Client) Listen(ctx context.Context) error {
 		c.mu.Unlock()
 	}
 
+	// Determine persistent IDs file path (empty if disabled)
+	persistentIDsFile := ""
+	if !c.disableFileStorage {
+		persistentIDsFile = c.config.PersistentIDsFile
+	}
+
 	// Create MCS client
 	mcsClient := &mcs.Client{
-		AndroidID:         creds.GCM.AndroidID,
-		SecurityToken:     creds.GCM.SecurityToken,
-		PersistentIDsFile: c.config.PersistentIDsFile,
-		OnConnected:       c.hooks.OnConnected,
-		OnDisconnected:    c.hooks.OnDisconnected,
+		AndroidID:            creds.GCM.AndroidID,
+		SecurityToken:        creds.GCM.SecurityToken,
+		PersistentIDsFile:    persistentIDsFile,
+		InitialPersistentIDs: c.initialPersistentIDs,
+		OnConnected:          c.hooks.OnConnected,
+		OnDisconnected:       c.hooks.OnDisconnected,
 		OnMessage: func(msg *pb.DataMessageStanza) {
 			c.handleMessage(msg, keyPair, authSecret)
 		},
+	}
+
+	// Set custom handlers if provided
+	if c.persistentIDsLoader != nil {
+		mcsClient.LoadPersistentIDs = mcs.PersistentIDsLoader(c.persistentIDsLoader)
+	}
+	if c.persistentIDsSaver != nil {
+		mcsClient.SavePersistentIDs = mcs.PersistentIDsSaver(c.persistentIDsSaver)
 	}
 
 	c.mu.Lock()
@@ -295,7 +330,31 @@ func (c *Client) SaveCredentials(path string) error {
 }
 
 // PersistentIDs returns the list of unacknowledged message IDs.
+// If a custom loader was provided, it will be used. Otherwise, reads from file.
 func (c *Client) PersistentIDs() []string {
+	// If MCS client is active, get from there
+	c.mu.RLock()
+	mcsClient := c.mcsClient
+	c.mu.RUnlock()
+
+	if mcsClient != nil {
+		return mcsClient.GetPersistentIDs()
+	}
+
+	// Try custom loader
+	if c.persistentIDsLoader != nil {
+		ids, err := c.persistentIDsLoader()
+		if err != nil {
+			return nil
+		}
+		return ids
+	}
+
+	// Fall back to file
+	if c.disableFileStorage || c.config.PersistentIDsFile == "" {
+		return nil
+	}
+
 	data, err := os.ReadFile(c.config.PersistentIDsFile)
 	if err != nil {
 		return nil
@@ -309,6 +368,16 @@ func (c *Client) PersistentIDs() []string {
 
 // ClearPersistentIDs removes all stored persistent IDs.
 func (c *Client) ClearPersistentIDs() error {
+	// If custom saver, save empty slice
+	if c.persistentIDsSaver != nil {
+		return c.persistentIDsSaver([]string{})
+	}
+
+	// Fall back to file
+	if c.disableFileStorage || c.config.PersistentIDsFile == "" {
+		return nil
+	}
+
 	return os.WriteFile(c.config.PersistentIDsFile, []byte("[]"), 0600)
 }
 

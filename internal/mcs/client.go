@@ -30,6 +30,12 @@ const (
 // OnMessageFunc is the callback invoked when a DataMessageStanza is received.
 type OnMessageFunc func(msg *pb.DataMessageStanza)
 
+// PersistentIDsLoader is a function that loads persistent IDs from custom storage.
+type PersistentIDsLoader func() ([]string, error)
+
+// PersistentIDsSaver is a function that saves persistent IDs to custom storage.
+type PersistentIDsSaver func(ids []string) error
+
 // Client manages the MCS connection for receiving push notifications.
 type Client struct {
 	AndroidID     uint64
@@ -37,12 +43,19 @@ type Client struct {
 	OnMessage     OnMessageFunc
 
 	// Connection lifecycle hooks
-	OnConnected    func()        // Called when connection is established and login succeeds
-	OnDisconnected func(error)   // Called when connection is lost
+	OnConnected    func()      // Called when connection is established and login succeeds
+	OnDisconnected func(error) // Called when connection is lost
 
 	// PersistentIDsFile is the path to persist unacked IDs across restarts.
-	// If empty, IDs are only kept in memory.
+	// If empty and no custom handlers are set, IDs are only kept in memory.
 	PersistentIDsFile string
+
+	// Custom persistent IDs handlers (take precedence over PersistentIDsFile)
+	LoadPersistentIDs PersistentIDsLoader
+	SavePersistentIDs PersistentIDsSaver
+
+	// InitialPersistentIDs can be set to provide initial IDs without loading from file/handler
+	InitialPersistentIDs []string
 
 	mu         sync.Mutex
 	unackedIDs []string
@@ -300,8 +313,34 @@ func (c *Client) sendSelectiveAck() error {
 	return c.sendMessage(TagIqStanza, iq)
 }
 
-// loadPersistentIDs loads unacked IDs from disk on startup.
+// loadPersistentIDs loads unacked IDs on startup.
+// Priority: InitialPersistentIDs > LoadPersistentIDs handler > PersistentIDsFile
 func (c *Client) loadPersistentIDs() {
+	// If initial IDs were provided directly, use them
+	if len(c.InitialPersistentIDs) > 0 {
+		c.mu.Lock()
+		c.unackedIDs = make([]string, len(c.InitialPersistentIDs))
+		copy(c.unackedIDs, c.InitialPersistentIDs)
+		c.mu.Unlock()
+		log.Printf("Loaded %d persistent IDs from initial values", len(c.InitialPersistentIDs))
+		return
+	}
+
+	// Try custom loader if available
+	if c.LoadPersistentIDs != nil {
+		ids, err := c.LoadPersistentIDs()
+		if err != nil {
+			log.Printf("Warning: custom persistent IDs loader failed: %v", err)
+			return
+		}
+		c.mu.Lock()
+		c.unackedIDs = ids
+		c.mu.Unlock()
+		log.Printf("Loaded %d persistent IDs from custom loader", len(ids))
+		return
+	}
+
+	// Fall back to file-based loading
 	if c.PersistentIDsFile == "" {
 		return
 	}
@@ -320,15 +359,26 @@ func (c *Client) loadPersistentIDs() {
 	log.Printf("Loaded %d persistent IDs from %s", len(ids), c.PersistentIDsFile)
 }
 
-// savePersistentIDs writes the current unacked IDs to disk.
+// savePersistentIDs writes the current unacked IDs.
+// Priority: SavePersistentIDs handler > PersistentIDsFile
 func (c *Client) savePersistentIDs() {
-	if c.PersistentIDsFile == "" {
-		return
-	}
 	c.mu.Lock()
 	ids := make([]string, len(c.unackedIDs))
 	copy(ids, c.unackedIDs)
 	c.mu.Unlock()
+
+	// Try custom saver if available
+	if c.SavePersistentIDs != nil {
+		if err := c.SavePersistentIDs(ids); err != nil {
+			log.Printf("Warning: custom persistent IDs saver failed: %v", err)
+		}
+		return
+	}
+
+	// Fall back to file-based saving
+	if c.PersistentIDsFile == "" {
+		return
+	}
 
 	data, err := json.Marshal(ids)
 	if err != nil {
@@ -338,4 +388,13 @@ func (c *Client) savePersistentIDs() {
 	if err := os.WriteFile(c.PersistentIDsFile, data, 0600); err != nil {
 		log.Printf("Warning: failed to save persistent IDs: %v", err)
 	}
+}
+
+// GetPersistentIDs returns a copy of the current unacked IDs.
+func (c *Client) GetPersistentIDs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ids := make([]string, len(c.unackedIDs))
+	copy(ids, c.unackedIDs)
+	return ids
 }
