@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 
-	"uebpush"
+	"github.com/pedrohavay/uebpush"
 )
 
 func registerCmd(args []string) {

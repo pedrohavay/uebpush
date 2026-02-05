@@ -10,12 +10,12 @@ import (
 	"strings"
 	"sync"
 
-	"uebpush/credentials"
-	"uebpush/crypto"
-	"uebpush/internal/checkin"
-	"uebpush/internal/gcmregister"
-	"uebpush/internal/mcs"
-	pb "uebpush/proto"
+	"github.com/pedrohavay/uebpush/credentials"
+	"github.com/pedrohavay/uebpush/crypto"
+	"github.com/pedrohavay/uebpush/internal/checkin"
+	"github.com/pedrohavay/uebpush/internal/gcmregister"
+	"github.com/pedrohavay/uebpush/internal/mcs"
+	pb "github.com/pedrohavay/uebpush/proto"
 )
 
 // Client is a Web Push client that can register for push notifications

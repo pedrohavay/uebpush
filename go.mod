@@ -1,4 +1,4 @@
-module uebpush
+module github.com/pedrohavay/uebpush
 
 go 1.24.0
 

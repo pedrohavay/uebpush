@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	pb "uebpush/proto"
+	pb "github.com/pedrohavay/uebpush/proto"
 
 	"google.golang.org/protobuf/proto"
 )

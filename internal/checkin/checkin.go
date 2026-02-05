@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 
-	pb "uebpush/proto"
+	pb "github.com/pedrohavay/uebpush/proto"
 
 	"google.golang.org/protobuf/proto"
 )

@@ -18,13 +18,13 @@ This enables server-side applications to receive the same push notifications tha
 ### As a library
 
 ```bash
-go get uebpush
+go get github.com/pedrohavay/uebpush
 ```
 
 ### As a CLI
 
 ```bash
-go install uebpush/cmd/uebpush@latest
+go install github.com/pedrohavay/uebpush/cmd/uebpush@latest
 ```
 
 ## Usage
@@ -67,7 +67,7 @@ import (
     "os/signal"
     "syscall"
 
-    "uebpush"
+    "github.com/pedrohavay/uebpush"
 )
 
 func main() {

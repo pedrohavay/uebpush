@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	pb "uebpush/proto"
+	pb "github.com/pedrohavay/uebpush/proto"
 
 	"google.golang.org/protobuf/proto"
 )

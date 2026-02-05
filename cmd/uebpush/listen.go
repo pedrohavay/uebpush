@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"uebpush"
+	"github.com/pedrohavay/uebpush"
 )
 
 func listenCmd(args []string) {
